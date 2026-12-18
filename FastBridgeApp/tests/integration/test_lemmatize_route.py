@@ -7,7 +7,8 @@ calling lemmatize() directly. To keep it test-only and offline we:
   - and monkeypatch tempfile so the route's hardcoded /tmp directory doesn't break the test
     on a machine without /tmp.
 It uses the real Latin_lemmata and Latin_morpheus_conversion data, so the assertions are
-structural (the CSV shape and the TEXT column) rather than tied to specific lemma values.
+structural (the CSV shape and the Orthographic Form column) rather than tied to specific
+lemma values.
 """
 import importlib
 import sys
@@ -29,13 +30,17 @@ _FAKE_MODULES = [
     "stanza",
     "cltk", "cltk.lemmatize", "cltk.lemmatize.lat", "cltk.lemmatize.grc",
     "cltk.utils", "cltk.data", "cltk.data.fetch",
+    # Faked so the Bridge-gloss lookup imports a stub instead of attempting a real
+    # Mongo connection (which would make this offline test slow/hang).
+    "mongo_connection",
 ]
 _LEMMATIZE = "routers.ToolsApp.lemmatize"
 
-# The original five columns the CSV has always started with. The route now appends
-# LOGEION, CONFIDENCE, CLTK, CLTK_LOGEION, STANZA, STANZA_LOGEION after these, so the
-# assertions below check the structural prefix and the TEXT column (index 4) instead of
-# an exact full-row match.
+# The CSV starts with the Bridge ontology columns, then Bridge Gloss, a Crosswalk
+# flag and the diagnostic columns (Suggested Lemma, Confidence, CLTK, Stanza,
+# Logeion, CLTK Logeion, Stanza Logeion). The assertions below check the
+# structural prefix and the Orthographic Form column (index 4), which the added
+# columns don't move, rather than an exact full-row match.
 STRUCTURAL_HEADER = "Head Word,Location,Section,Counter,Orthographic Form"
 
 
@@ -88,7 +93,7 @@ def test_post_returns_lemmatized_csv(client):
     body = resp.content.decode("utf-8-sig")  # the route prepends a BOM
     lines = [line for line in body.splitlines() if line]
 
-    # Header starts with the Bridge ontology columns (a Crosswalk column follows).
+    # Header starts with the Bridge ontology columns (Crosswalk + diagnostics follow).
     assert lines[0].startswith(STRUCTURAL_HEADER)
     assert len(lines) == 3                       # header + one row per input word
 
