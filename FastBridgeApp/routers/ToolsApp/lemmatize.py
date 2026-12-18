@@ -52,6 +52,14 @@ LOGEION_BASE_URL = "https://logeion.uchicago.edu/"
 # Tool prefixes that may be attached to the TITLE column
 TOOL_PREFIXES = ("hybrid", "cltk", "stanza", "morpheus")
 
+# Bridge dictionary collections (in the `dictionaries` Mongo database). The
+# gloss for a Head Word is the SHORT_DEFINITION field of the doc whose TITLE is
+# that Head Word — the same collections the rest of the site reads.
+BRIDGE_DICT_COLLECTIONS = {
+    "latin": "bridge_latin_dictionary",
+    "greek": "bridge_greek_dictionary",
+}
+
 # Greek sentence punctuation that string.punctuation does NOT cover.
 # Defined via code points to avoid two visually-identical dot characters in
 # source: middle dot (U+00B7) and the Greek ano teleia (U+0387). Without
@@ -192,6 +200,35 @@ def crosswalk_headword(lemma: str, conversion: dict):
     return lemma, False
 
 
+def build_gloss_map(headwords, language: str):
+    """Look up the Bridge gloss (SHORT_DEFINITION) for a set of Bridge Head Words
+    (TITLE) from the Bridge dictionary, in ONE query.
+
+    Returns {head_word: gloss}. Returns {} if the dictionary database is
+    unreachable (e.g. Mongo is blocked locally) so the lemmatizer still works
+    offline — the Bridge Gloss column is simply left blank. NONE head words are
+    skipped."""
+    wanted = {h for h in headwords if h and h.strip().upper() != "NONE"}
+    if not wanted:
+        return {}
+    dict_name = BRIDGE_DICT_COLLECTIONS.get(language.lower(), BRIDGE_DICT_COLLECTIONS["latin"])
+    try:
+        # Imported lazily and defensively: the lemmatizer must not hard-depend on
+        # a live Mongo, and importing at module load would couple it to one.
+        from mongo_connection import dict_db
+        collection = dict_db.get_collection(dict_name)
+        cursor = collection.find(
+            {"TITLE": {"$in": list(wanted)}},
+            {"TITLE": 1, "SHORT_DEFINITION": 1, "_id": 0},
+        )
+        return {doc["TITLE"]: (doc.get("SHORT_DEFINITION") or "")
+                for doc in cursor if "TITLE" in doc}
+    except Exception as e:
+        print(f"WARNING: could not load Bridge glosses ({type(e).__name__}: {e}); "
+              f"Bridge Gloss column left blank.")
+        return {}
+
+
 def get_pipeline(language: str):
     global stanza_pipelines
     lang_code = {"latin": "la", "greek": "grc"}.get(language.lower())
@@ -307,16 +344,20 @@ def resolve_ensemble(word: str, word_clean: str, language: str, cltk, stanza_map
     """
     lang = language.lower()
 
-    # 1. Authoritative hand-built table
-    if lang == "latin" and word_clean in LATIN_INVARIABLES:
-        return LATIN_INVARIABLES[word_clean], "high", "", ""
-    if lang == "greek" and word_clean in GREEK_INVARIABLES:
-        return GREEK_INVARIABLES[word_clean], "high", "", ""
-
+    # Engine candidates are computed up front so they can be recorded even for
+    # invariables (words answered by the hand-built table). CLTK runs per word;
+    # Stanza is a free lookup in the precomputed map.
     c = cltk_lemma_for(word_clean, language, cltk)
     entry = stanza_map.get(word_clean)
     s = entry["lemma"] if entry else ""
     s_upos = entry["upos"] if entry else None
+
+    # 1. Authoritative hand-built table. Keep the table's answer at high
+    # confidence, but still surface what each engine guessed in the candidates.
+    if lang == "latin" and word_clean in LATIN_INVARIABLES:
+        return LATIN_INVARIABLES[word_clean], "high", c, s
+    if lang == "greek" and word_clean in GREEK_INVARIABLES:
+        return GREEK_INVARIABLES[word_clean], "high", c, s
 
     if c and s:
         if _normalize_for_compare(c, language) == _normalize_for_compare(s, language):
@@ -346,6 +387,7 @@ async def lemmatizing_handler(
     language: str = Form(...),
     poetry: str = Form(...),
     resulting_filename: str = Form("tempfile"),
+    headword_form: str = Form("Bridge"),
     text: str = Form(""),
     file: Optional[UploadFile] = File(None)
 ):
@@ -375,7 +417,7 @@ async def lemmatizing_handler(
         # Stanza/CLTK inference is CPU-bound; run it off the event loop so a
         # single request can't stall other concurrent requests on this worker.
         csv_output = await run_in_threadpool(
-            lemmatize, source, location, marker_re, language, lemma_lex, format, poetry
+            lemmatize, source, location, marker_re, language, lemma_lex, format, poetry, headword_form
         )
         outputfile.write('﻿'.encode('utf-8'))
         outputfile.write(csv_output.encode('utf-8'))
@@ -390,6 +432,7 @@ async def lemmatizing_json_handler(
     language: str = Form(...),
     poetry: str = Form(...),
     resulting_filename: str = Form("tempfile"),
+    headword_form: str = Form("Bridge"),
     text: str = Form(""),
     file: Optional[UploadFile] = File(None),
 ):
@@ -416,7 +459,7 @@ async def lemmatizing_json_handler(
         return JSONResponse({"error": "Please enter or upload text."}, status_code=400)
 
     annotated = await run_in_threadpool(
-        lemmatize_annotate, source, location, marker_re, language, lemma_lex, format, poetry_bool
+        lemmatize_annotate, source, location, marker_re, language, lemma_lex, format, poetry_bool, headword_form
     )
     segments = annotated["segments"]
 
@@ -450,11 +493,12 @@ def depunctuate(text: str):
     return regex.sub(f"[{string.punctuation}{GREEK_PUNCTUATION}]", "", text)
 
 
-def lemmatize_annotate(text, location, marker_re, language, lemma_lex, format, poetry):
+def lemmatize_annotate(text, location, marker_re, language, lemma_lex, format, poetry, headword_form="Bridge", include_gloss=False):
     """Core lemmatization loop. Single pass producing two things:
 
-      rows     — one dict per lemmatized token (title/location/section/
-                 running_count/text). Feeds the CSV endpoint via lemmatize().
+      rows     — one dict per lemmatized token (headword/crosswalk/location/
+                 section/running_count/text plus the lemma, confidence, engine
+                 candidates and Logeion links). Feeds the CSV via lemmatize().
       segments — the original text broken into ordered pieces that preserve
                  whitespace and line breaks, so the frontend can render the
                  text as paragraphs or as a table, with a per-word confidence.
@@ -462,6 +506,11 @@ def lemmatize_annotate(text, location, marker_re, language, lemma_lex, format, p
     For the Hybrid format, CLTK and Stanza are BOTH consulted for every word:
     Stanza runs once over the whole text (context + speed), CLTK runs per word,
     and their agreement drives a confidence level.
+
+    headword_form controls what goes in the Head Word column:
+      "Bridge"   — the crosswalked Bridge dictionary Head Word (import-ready)
+      "Morpheus" — the plain resolved lemma
+    The crosswalk is attempted either way, so the Crosswalk flag stays meaningful.
 
     Segment shapes:
       {"t": "s", "x": "<whitespace>"}                       literal spacing
@@ -485,6 +534,11 @@ def lemmatize_annotate(text, location, marker_re, language, lemma_lex, format, p
     is_stanza_only = ("STANZA" in fmt) and not is_hybrid
     use_stanza = is_hybrid or is_stanza_only
     use_cltk = is_hybrid or is_cltk_only
+
+    # Output form for the Head Word column: Bridge Head Word (import-ready) or
+    # the plain morpheus lemma. Defaults to Bridge; only an explicit "Morpheus"
+    # choice switches it.
+    use_bridge_form = "MORPHEUS" not in (headword_form or "").upper()
 
     # Run Stanza once over the ORIGINAL text (before we insert poetry markers or
     # swap periods for underscores), so it tokenizes and lemmatizes naturally.
@@ -547,6 +601,7 @@ def lemmatize_annotate(text, location, marker_re, language, lemma_lex, format, p
         elif is_cltk_only:
             c = cltk_lemma_for(word_clean, language, cltk)
             resolved_lemma = c or "NONE"
+            cltk_alt = c
             title = f"cltk: {c}" if c else "cltk: NONE"
             conf = "medium" if c else "none"
 
@@ -554,6 +609,7 @@ def lemmatize_annotate(text, location, marker_re, language, lemma_lex, format, p
             entry = stanza_map.get(word_clean)
             s = entry["lemma"] if entry else ""
             resolved_lemma = s or "NONE"
+            stanza_alt = s
             title = f"stanza: {s}" if s else "stanza: NONE"
             conf = "medium" if s else "none"
 
@@ -565,14 +621,42 @@ def lemmatize_annotate(text, location, marker_re, language, lemma_lex, format, p
                 title = "morpheus: NONE"
 
         # Crosswalk the resolved lemma to its Bridge dictionary Head Word.
-        # A failure (resolved a lemma, but it has no Bridge Head Word) is flagged
-        # so a human can supply a headword before importing into the Bridge.
-        if resolved_lemma.strip().upper() == "NONE":
-            headword = "NONE"
+        # Attempted regardless of the chosen output form, so the Crosswalk flag
+        # (resolved a lemma but it has no Bridge Head Word) stays meaningful and a
+        # human can supply a headword before importing into the Bridge.
+        lemma_is_none = resolved_lemma.strip().upper() == "NONE"
+        if lemma_is_none:
+            bridge_headword = "NONE"
             crosswalk_failed = False
         else:
-            headword, _ok = crosswalk_headword(resolved_lemma, conversion)
+            bridge_headword, _ok = crosswalk_headword(resolved_lemma, conversion)
             crosswalk_failed = not _ok
+
+        # Head Word column respects the chosen output form.
+        if lemma_is_none:
+            headword = "NONE"
+        elif use_bridge_form:
+            headword = bridge_headword
+        else:
+            headword = resolved_lemma
+
+        # Logeion links. When the two engines disagree (a "review" word) there is
+        # no single agreed lemma to link, so the basic Logeion column carries a
+        # DISAGREE flag and each engine's own Logeion link is filled in instead.
+        # Otherwise the basic column holds the single link and the per-engine
+        # Logeion columns stay blank.
+        if lemma_is_none:
+            lemma_logeion = ""
+            cltk_logeion = ""
+            stanza_logeion = ""
+        elif conf == "review":
+            lemma_logeion = "DISAGREE"
+            cltk_logeion = build_logeion_url(cltk_alt, language) if cltk_alt else ""
+            stanza_logeion = build_logeion_url(stanza_alt, language) if stanza_alt else ""
+        else:
+            lemma_logeion = build_logeion_url(resolved_lemma, language)
+            cltk_logeion = ""
+            stanza_logeion = ""
 
         row = {
             "title": title,
@@ -582,11 +666,16 @@ def lemmatize_annotate(text, location, marker_re, language, lemma_lex, format, p
             "section": section,
             "running_count": running_count,
             "text": word_original,
-            "conf": conf,
+            "bridge_headword": bridge_headword,
+            "gloss": "",
+            "lemma": "" if lemma_is_none else resolved_lemma,
+            "conf": conf or "",
+            "cltk": cltk_alt,
+            "stanza": stanza_alt,
+            "logeion": lemma_logeion,
+            "cltk_logeion": cltk_logeion,
+            "stanza_logeion": stanza_logeion,
         }
-        if conf == "review":
-            row["cltk"] = cltk_alt
-            row["stanza"] = stanza_alt
         rows.append(row)
 
         _tool, disp_lemma = split_title(title)
@@ -612,12 +701,25 @@ def lemmatize_annotate(text, location, marker_re, language, lemma_lex, format, p
         segments.append(seg)
         running_count += 1
 
+    # Bridge glosses: one batched lookup for every Head Word in the text. Only
+    # done when asked (the CSV path), so the on-page display stays fast and never
+    # needs Mongo. Keyed by the Bridge Head Word (TITLE) even in Morpheus output
+    # form, since the gloss is a property of the Bridge entry.
+    if include_gloss:
+        gloss_map = build_gloss_map((r["bridge_headword"] for r in rows), language)
+        if gloss_map:
+            for r in rows:
+                r["gloss"] = gloss_map.get(r["bridge_headword"], "")
+
     return {"rows": rows, "segments": segments, "stanza_error": stanza_error}
 
 
-def lemmatize_rows(text, location, marker_re, language, lemma_lex, format, poetry):
-    """Thin wrapper kept for the CSV path — returns just the rows."""
-    return lemmatize_annotate(text, location, marker_re, language, lemma_lex, format, poetry)["rows"]
+def lemmatize_rows(text, location, marker_re, language, lemma_lex, format, poetry, headword_form="Bridge"):
+    """Thin wrapper kept for the CSV path — returns just the rows (with Bridge glosses)."""
+    return lemmatize_annotate(
+        text, location, marker_re, language, lemma_lex, format, poetry,
+        headword_form, include_gloss=True,
+    )["rows"]
 
 
 def _csv_field(value) -> str:
@@ -630,25 +732,41 @@ def _csv_field(value) -> str:
     return s
 
 
-def lemmatize(text, location, marker_re, language, lemma_lex, format, poetry):
+# CSV columns: the revised Bridge ontology, a Crosswalk flag, and the diagnostic
+# data (suggested lemma, confidence, both engine candidates, Logeion links).
+CSV_HEADER = [
+    "Head Word", "Location", "Section", "Counter", "Orthographic Form",
+    "Bridge Gloss", "Crosswalk", "Suggested Lemma", "Confidence",
+    "CLTK", "Stanza", "Logeion", "CLTK Logeion", "Stanza Logeion",
+]
+
+
+def lemmatize(text, location, marker_re, language, lemma_lex, format, poetry, headword_form="Bridge"):
     """Build the CSV string from lemmatize_rows().
 
     Column headers match the revised Bridge-database ontology:
         Head Word, Location, Section, Counter, Orthographic Form
-    where Head Word is the resolved lemma crosswalked to its Bridge dictionary
-    Head Word (e.g. IAPETVS/N), and Orthographic Form is the original word.
+    where Head Word is the resolved lemma rendered in the chosen output form
+    (Bridge Head Word e.g. IAPETVS/N, or the plain morpheus lemma), and
+    Orthographic Form is the original word.
 
-    A final Crosswalk column flags a resolved word whose lemma had no Bridge Head
-    Word in the morpheus->Bridge equivalence table (conversion_dict); those rows
-    need a manual headword before they can be imported into the Bridge. Every
-    field is CSV-quoted when needed so punctuation can't shift columns."""
-    output_lines = ["Head Word,Location,Section,Counter,Orthographic Form,Crosswalk"]
-    rows = lemmatize_rows(text, location, marker_re, language, lemma_lex, format, poetry)
+    A Crosswalk column flags a resolved word whose lemma had no Bridge Head Word
+    in the morpheus->Bridge equivalence table (conversion_dict); those rows need
+    a manual headword before import. The remaining columns carry the diagnostic
+    data: the Suggested Lemma, the Confidence level, each engine's candidate
+    (CLTK / Stanza), and Logeion dictionary links. Every field is CSV-quoted
+    when needed so punctuation can't shift columns."""
+    output_lines = [",".join(CSV_HEADER)]
+    rows = lemmatize_rows(text, location, marker_re, language, lemma_lex, format, poetry, headword_form)
     for row in rows:
         crosswalk = "FAILED" if row.get("crosswalk_failed") else ""
         fields = [
             row["headword"], row["location"], row["section"],
-            row["running_count"], row["text"], crosswalk,
+            row["running_count"], row["text"], row.get("gloss", ""), crosswalk,
+            row.get("lemma", ""), row.get("conf", ""),
+            row.get("cltk", ""), row.get("stanza", ""),
+            row.get("logeion", ""), row.get("cltk_logeion", ""),
+            row.get("stanza_logeion", ""),
         ]
         output_lines.append(",".join(_csv_field(f) for f in fields))
     return "\n".join(output_lines) + "\n"
